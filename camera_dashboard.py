@@ -201,6 +201,48 @@ except ImportError:
 VERSION = '228.0'
 SCHEMA_VERSION = 140
 SCRIPT_DIR    = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_dotenv_files(extra_dirs=()) -> list[str]:
+    """Load .env / .env.production files into os.environ without overwriting existing env vars."""
+    loaded = []
+    seen = set()
+    search_dirs = [SCRIPT_DIR, os.getcwd(), *list(extra_dirs or ())]
+    for base in search_dirs:
+        if not base:
+            continue
+        abs_base = os.path.abspath(base)
+        for fname in ('.env', '.env.production', '.env.local'):
+            fpath = os.path.join(abs_base, fname)
+            if fpath in seen or not os.path.isfile(fpath):
+                continue
+            seen.add(fpath)
+            try:
+                with open(fpath, 'r', encoding='utf-8') as fh:
+                    for raw_line in fh:
+                        line = raw_line.strip()
+                        if not line or line.startswith('#'):
+                            continue
+                        if line.startswith('export '):
+                            line = line[7:].strip()
+                        if '=' not in line:
+                            continue
+                        key, val = line.split('=', 1)
+                        key = key.strip()
+                        val = val.strip()
+                        if not key:
+                            continue
+                        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                            val = val[1:-1]
+                        os.environ.setdefault(key, val)
+                loaded.append(fpath)
+            except OSError:
+                continue
+    return loaded
+
+
+_LOADED_ENV_FILES = _load_dotenv_files()
+
 # Default runtime/data location is the project workspace itself.
 # Set CAMERA_DATA_DIR only when a different location is intentionally desired.
 def _default_data_dir() -> str:
@@ -718,14 +760,996 @@ if not stream_error_log.handlers:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# PUBLIC SITE URL & WORLDWIDE ACCESS RESOLVER
+# ══════════════════════════════════════════════════════════════════════════════
+
+_PUBLIC_ACCESS_LOCK = threading.RLock()
+_PUBLIC_ACCESS_STATE = {
+    'configured_url': '',
+    'platform_name': 'Local / Self-Hosted',
+    'platform_url': '',
+    'tunnel_provider': 'off',
+    'tunnel_status': 'inactive',
+    'tunnel_url': '',
+    'tunnel_error': '',
+    'static_domain': '',
+    'is_static': False,
+    'static_kind': 'local',
+    'observed_request_url': '',
+    'bind_host': '127.0.0.1',
+    'port': 5000,
+    'hosted_env': False,
+}
+_PUBLIC_TUNNEL_PROC = None
+_PUBLIC_TUNNEL_READY = threading.Event()
+_PUBLIC_TUNNEL_TG_SENT = threading.Event()
+
+
+def _normalize_static_domain(raw: str) -> str:
+    """Normalize a hostname or URL (e.g. my-cam.ngrok-free.app) into a clean bare domain or slug."""
+    val = str(raw or '').strip()
+    if not val:
+        return ''
+    if any(ch in val for ch in ('\r', '\n', '\t', ' ')):
+        val = val.split()[0]
+    if '://' in val:
+        try:
+            sp = urlsplit(val)
+            val = sp.netloc or sp.path
+        except Exception:
+            val = val.split('://', 1)[-1]
+    val = val.split('/', 1)[0].split('?', 1)[0].split('#', 1)[0].strip()
+    if ':' in val:
+        val = val.split(':', 1)[0].strip()
+    return re.sub(r'[^a-zA-Z0-9.-]', '', val).strip('.-').lower()
+
+
+def _extract_custom_subdomain(raw: str) -> str:
+    """Extract a clean DNS label for custom-subdomain tunnels such as serveo.net."""
+    pre = str(raw or '').strip().replace('_', '-')
+    dom = _normalize_static_domain(pre)
+    if not dom:
+        return ''
+    label = dom.split('.', 1)[0] if '.' in dom else dom
+    label = re.sub(r'[^a-z0-9-]+', '-', label.lower()).strip('-')
+    return label[:63].strip('-')
+
+
+def _normalize_public_url(raw: str) -> str:
+    """Normalize a hostname or URL into a clean http(s) origin/base URL."""
+    val = str(raw or '').strip()
+    if not val:
+        return ''
+    # Reject newlines/whitespace injection attempts
+    if any(ch in val for ch in ('\r', '\n', '\t', ' ')):
+        val = val.split()[0]
+    if '://' not in val:
+        host_part = val.split('/', 1)[0].split(':', 1)[0].strip().lower()
+        scheme = 'http' if host_part in {'127.0.0.1', 'localhost', '::1'} else 'https'
+        val = f'{scheme}://{val}'
+    try:
+        parsed = urlsplit(val)
+    except Exception:
+        return ''
+    if parsed.scheme not in {'http', 'https'} or not parsed.netloc:
+        return ''
+    clean_path = parsed.path.rstrip('/')
+    return f'{parsed.scheme}://{parsed.netloc}{clean_path}'
+
+
+def _is_loopback_or_wildcard_host(host: str) -> bool:
+    h = str(host or '').strip().lower()
+    if not h:
+        return True
+    if h.startswith('['):
+        h = h[1:].split(']', 1)[0]
+    elif ':' in h:
+        h = h.rsplit(':', 1)[0]
+    return h in {'127.0.0.1', 'localhost', '0.0.0.0', '::1', '::'} or h.endswith('.internal')
+
+
+def _detect_hosted_env() -> bool:
+    return bool(
+        os.getenv('PORT')
+        or os.getenv('REPLIT_PORT')
+        or os.getenv('RAILWAY_ENVIRONMENT')
+        or os.getenv('RAILWAY_PROJECT_ID')
+        or os.getenv('RAILWAY_PUBLIC_DOMAIN')
+        or os.getenv('RAILWAY_STATIC_URL')
+        or os.getenv('RENDER')
+        or os.getenv('RENDER_EXTERNAL_URL')
+        or os.getenv('RENDER_EXTERNAL_HOSTNAME')
+        or os.getenv('FLY_APP_NAME')
+        or os.getenv('DYNO')
+        or os.getenv('HEROKU_APP_NAME')
+        or os.getenv('KOYEB_APP_NAME')
+        or os.getenv('KOYEB_PUBLIC_DOMAIN')
+        or os.getenv('SPACE_ID')
+        or os.getenv('SPACE_HOST')
+        or os.getenv('REPL_ID')
+        or os.getenv('REPLIT_DEV_DOMAIN')
+        or os.getenv('REPLIT_DOMAINS')
+        or os.getenv('REPLIT_DEPLOYMENT')
+        or os.getenv('K_SERVICE')
+        or os.getenv('CLOUD_RUN_SERVICE')
+        or os.getenv('CODESPACE_NAME')
+        or os.getenv('GITPOD_WORKSPACE_URL')
+        or os.getenv('WEBSITE_HOSTNAME')
+        or os.getenv('CAMERA_PUBLIC_URL')
+        or os.getenv('CAMERA_SITE_NAME')
+        or os.getenv('PUBLIC_URL')
+        or os.getenv('APP_URL')
+    )
+
+
+def _detect_colab_env() -> bool:
+    return bool(
+        os.getenv('COLAB_RELEASE_TAG')
+        or os.getenv('COLAB_BACKEND_VERSION')
+        or os.getenv('COLAB_GPU')
+        or os.getenv('COLAB_JUPYTER_TOKEN')
+        or os.getenv('DATALAB_SETTINGS_OVERRIDES')
+        or os.path.isdir('/content/sample_data')
+    )
+
+
+def _detect_platform_info(port: int = 5000) -> tuple[str, str]:
+    """Detect cloud/PaaS platform name and its public HTTPS URL from environment."""
+    # 1. Railway
+    if os.getenv('RAILWAY_ENVIRONMENT') or os.getenv('RAILWAY_PROJECT_ID') or os.getenv('RAILWAY_PUBLIC_DOMAIN') or os.getenv('RAILWAY_STATIC_URL'):
+        domain = (os.getenv('RAILWAY_PUBLIC_DOMAIN') or os.getenv('RAILWAY_STATIC_URL') or '').strip()
+        return 'Railway', _normalize_public_url(domain)
+
+    # 2. Render
+    if os.getenv('RENDER') or os.getenv('RENDER_EXTERNAL_URL') or os.getenv('RENDER_EXTERNAL_HOSTNAME'):
+        ext = (os.getenv('RENDER_EXTERNAL_URL') or os.getenv('RENDER_EXTERNAL_HOSTNAME') or '').strip()
+        return 'Render', _normalize_public_url(ext)
+
+    # 3. Replit
+    if os.getenv('REPLIT_DOMAINS') or os.getenv('REPLIT_DEV_DOMAIN') or os.getenv('REPL_ID') or os.getenv('REPLIT_DEPLOYMENT'):
+        domains_raw = (os.getenv('REPLIT_DOMAINS') or '').strip()
+        first_domain = next((d.strip() for d in domains_raw.split(',') if d.strip()), '')
+        dev_domain = (os.getenv('REPLIT_DEV_DOMAIN') or '').strip()
+        slug = (os.getenv('REPL_SLUG') or '').strip()
+        owner = (os.getenv('REPL_OWNER') or '').strip()
+        cand = first_domain or dev_domain or (f'{slug}.{owner}.repl.co' if slug and owner else '')
+        return 'Replit', _normalize_public_url(cand)
+
+    # 4. Fly.io
+    if os.getenv('FLY_APP_NAME'):
+        app_name = os.getenv('FLY_APP_NAME', '').strip()
+        return 'Fly.io', _normalize_public_url(f'https://{app_name}.fly.dev' if app_name else '')
+
+    # 5. Koyeb
+    if os.getenv('KOYEB_APP_NAME') or os.getenv('KOYEB_PUBLIC_DOMAIN'):
+        dom = (os.getenv('KOYEB_PUBLIC_DOMAIN') or '').strip()
+        return 'Koyeb', _normalize_public_url(dom)
+
+    # 6. Heroku
+    if os.getenv('DYNO') or os.getenv('HEROKU_APP_NAME'):
+        h_name = (os.getenv('HEROKU_APP_NAME') or '').strip()
+        return 'Heroku', _normalize_public_url(f'https://{h_name}.herokuapp.com' if h_name else '')
+
+    # 7. Hugging Face Spaces
+    if os.getenv('SPACE_HOST') or os.getenv('SPACE_ID'):
+        sh = (os.getenv('SPACE_HOST') or '').strip()
+        sid = (os.getenv('SPACE_ID') or '').strip()
+        cand = sh or (f'https://huggingface.co/spaces/{sid}' if sid else '')
+        return 'Hugging Face Spaces', _normalize_public_url(cand)
+
+    # 8. Google Colab (check before Cloud Run fallback in case any GCE metadata vars are present)
+    if _detect_colab_env():
+        return 'Google Colab', ''
+
+    # 9. Google Cloud Run
+    if os.getenv('K_SERVICE') or os.getenv('CLOUD_RUN_SERVICE'):
+        return 'Google Cloud Run', ''
+
+    # 10. GitHub Codespaces
+    if os.getenv('CODESPACE_NAME'):
+        cs = os.getenv('CODESPACE_NAME', '').strip()
+        fwd_dom = (os.getenv('GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN') or 'app.github.dev').strip()
+        return 'GitHub Codespaces', _normalize_public_url(f'https://{cs}-{int(port)}.{fwd_dom}')
+
+    # 11. Gitpod
+    if os.getenv('GITPOD_WORKSPACE_URL'):
+        gurl = os.getenv('GITPOD_WORKSPACE_URL', '').strip()
+        try:
+            sp = urlsplit(gurl)
+            if sp.netloc:
+                return 'Gitpod', _normalize_public_url(f'{sp.scheme or "https"}://{int(port)}-{sp.netloc}')
+        except Exception:
+            pass
+        return 'Gitpod', ''
+
+    # 12. Azure App Service
+    if os.getenv('WEBSITE_HOSTNAME'):
+        return 'Azure App Service', _normalize_public_url(os.getenv('WEBSITE_HOSTNAME', ''))
+
+    # 13. Generic hosted container
+    if os.getenv('PORT'):
+        return 'Hosted Container / PaaS', ''
+
+    return 'Local / Self-Hosted', ''
+
+
+def _init_public_access(port: int, bind_host: str, configured_url: str = '', hosted_env: bool = False) -> None:
+    env_url = (
+        configured_url
+        or os.getenv('CAMERA_PUBLIC_URL')
+        or os.getenv('CAMERA_SITE_NAME')
+        or os.getenv('PUBLIC_URL')
+        or os.getenv('APP_URL')
+        or os.getenv('SITE_URL')
+        or os.getenv('BASE_URL')
+        or ''
+    )
+    norm_cfg = _normalize_public_url(env_url)
+    plat_name, plat_url = _detect_platform_info(port)
+    with _PUBLIC_ACCESS_LOCK:
+        _PUBLIC_ACCESS_STATE.update({
+            'configured_url': norm_cfg,
+            'platform_name': plat_name,
+            'platform_url': plat_url,
+            'bind_host': str(bind_host or '127.0.0.1'),
+            'port': int(port),
+            'hosted_env': bool(hosted_env),
+        })
+
+
+def _resolve_public_url(port: int | None = None, bind_host: str = '') -> tuple[str, str]:
+    """Return (resolved_url, source_kind) prioritizing real site names over localhost."""
+    with _PUBLIC_ACCESS_LOCK:
+        eff_port = int(port or _PUBLIC_ACCESS_STATE.get('port') or 5000)
+        eff_bind = str(bind_host or _PUBLIC_ACCESS_STATE.get('bind_host') or '127.0.0.1')
+        if _PUBLIC_ACCESS_STATE.get('configured_url'):
+            return _PUBLIC_ACCESS_STATE['configured_url'], 'configured'
+        if _PUBLIC_ACCESS_STATE.get('tunnel_url'):
+            return _PUBLIC_ACCESS_STATE['tunnel_url'], f"tunnel:{_PUBLIC_ACCESS_STATE.get('tunnel_provider') or 'cloudflared'}"
+        if _PUBLIC_ACCESS_STATE.get('platform_url'):
+            return _PUBLIC_ACCESS_STATE['platform_url'], f"platform:{_PUBLIC_ACCESS_STATE.get('platform_name') or 'hosted'}"
+        if _PUBLIC_ACCESS_STATE.get('observed_request_url'):
+            return _PUBLIC_ACCESS_STATE['observed_request_url'], 'request-host'
+    # Never return 0.0.0.0 as a clickable browser URL; use 127.0.0.1 when no site name is known yet.
+    local_host = '127.0.0.1' if eff_bind in {'0.0.0.0', '::', ''} else eff_bind
+    return f'http://{local_host}:{eff_port}', 'local-bind'
+
+
+def _public_access_snapshot() -> dict:
+    with _PUBLIC_ACCESS_LOCK:
+        port = int(_PUBLIC_ACCESS_STATE.get('port') or 5000)
+        bind_host = str(_PUBLIC_ACCESS_STATE.get('bind_host') or '127.0.0.1')
+        resolved, source = _resolve_public_url(port, bind_host)
+        t_prov = str(_PUBLIC_ACCESS_STATE.get('tunnel_provider') or 'off')
+        t_static = bool(_PUBLIC_ACCESS_STATE.get('is_static'))
+        s_domain = str(_PUBLIC_ACCESS_STATE.get('static_domain') or '')
+        if source == 'configured' or source.startswith('platform:'):
+            is_static = True
+            static_kind = 'static'
+        elif source.startswith('tunnel:'):
+            if t_static:
+                is_static = True
+                static_kind = 'static'
+            elif t_prov == 'serveo' and s_domain:
+                is_static = False
+                static_kind = 'custom-best-effort'
+            else:
+                is_static = False
+                static_kind = 'ephemeral'
+        elif source == 'request-host':
+            is_static = True
+            static_kind = 'static'
+        else:
+            is_static = False
+            static_kind = 'local'
+        return {
+            'public_url': resolved,
+            'source': source,
+            'is_worldwide': source != 'local-bind',
+            'is_static': is_static,
+            'static_kind': static_kind,
+            'static_domain': s_domain,
+            'platform_name': _PUBLIC_ACCESS_STATE.get('platform_name', 'Local / Self-Hosted'),
+            'platform_url': _PUBLIC_ACCESS_STATE.get('platform_url', ''),
+            'configured_url': _PUBLIC_ACCESS_STATE.get('configured_url', ''),
+            'tunnel_provider': t_prov,
+            'tunnel_status': _PUBLIC_ACCESS_STATE.get('tunnel_status', 'inactive'),
+            'tunnel_url': _PUBLIC_ACCESS_STATE.get('tunnel_url', ''),
+            'tunnel_error': _PUBLIC_ACCESS_STATE.get('tunnel_error', ''),
+            'observed_request_url': _PUBLIC_ACCESS_STATE.get('observed_request_url', ''),
+            'bind_host': bind_host,
+            'port': port,
+            'hosted_env': bool(_PUBLIC_ACCESS_STATE.get('hosted_env')),
+        }
+
+
+def _stop_public_tunnel() -> None:
+    global _PUBLIC_TUNNEL_PROC
+    proc = _PUBLIC_TUNNEL_PROC
+    _PUBLIC_TUNNEL_PROC = None
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    except Exception:
+        pass
+    with _PUBLIC_ACCESS_LOCK:
+        _PUBLIC_ACCESS_STATE['tunnel_status'] = 'stopped'
+
+
+def _find_or_install_cloudflared(auto_install: bool = False) -> str:
+    """Locate cloudflared binary or download the official standalone binary if permitted."""
+    existing = shutil.which('cloudflared')
+    if existing:
+        return existing
+    bin_name = 'cloudflared.exe' if os.name == 'nt' else 'cloudflared'
+    local_bin = os.path.join(DATA_DIR, 'bin', bin_name)
+    if os.path.isfile(local_bin) and (os.name == 'nt' or os.access(local_bin, os.X_OK)):
+        return local_bin
+    if not auto_install:
+        return ''
+
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    arch_map = {
+        'x86_64': 'amd64', 'amd64': 'amd64',
+        'aarch64': 'arm64', 'arm64': 'arm64',
+        'armv7l': 'arm', 'armhf': 'arm',
+    }
+    arch = arch_map.get(mach, '')
+    if not arch:
+        return ''
+    if sys_name == 'linux':
+        dl_url = f'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{arch}'
+    elif sys_name == 'darwin' and arch in {'amd64', 'arm64'}:
+        dl_url = f'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-{arch}.tgz'
+    elif sys_name == 'windows' and arch == 'amd64':
+        dl_url = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe'
+    else:
+        return ''
+
+    os.makedirs(os.path.dirname(local_bin), exist_ok=True)
+    tmp_bin = local_bin + '.tmp'
+    print('[Tunnel] Downloading cloudflared binary for worldwide HTTPS URL…', flush=True)
+    try:
+        if dl_url.endswith('.tgz'):
+            import tarfile
+            tgz_path = local_bin + '.tgz'
+            if _requests is not None:
+                resp = _requests.get(dl_url, timeout=45, stream=True)
+                resp.raise_for_status()
+                with open(tgz_path, 'wb') as out:
+                    for chunk in resp.iter_content(65536):
+                        if chunk:
+                            out.write(chunk)
+            else:
+                import urllib.request
+                urllib.request.urlretrieve(dl_url, tgz_path)
+            with tarfile.open(tgz_path, 'r:gz') as tf:
+                member = next((m for m in tf.getmembers() if m.name.endswith('cloudflared')), None)
+                if member is None:
+                    return ''
+                src_fh = tf.extractfile(member)
+                if src_fh is None:
+                    return ''
+                with open(tmp_bin, 'wb') as out:
+                    shutil.copyfileobj(src_fh, out)
+            try:
+                os.remove(tgz_path)
+            except OSError:
+                pass
+        else:
+            if _requests is not None:
+                resp = _requests.get(dl_url, timeout=45, stream=True)
+                resp.raise_for_status()
+                with open(tmp_bin, 'wb') as out:
+                    for chunk in resp.iter_content(65536):
+                        if chunk:
+                            out.write(chunk)
+            else:
+                import urllib.request
+                urllib.request.urlretrieve(dl_url, tmp_bin)
+        if not os.path.isfile(tmp_bin) or os.path.getsize(tmp_bin) < 1_000_000:
+            raise RuntimeError('downloaded cloudflared binary looks incomplete')
+        if os.name != 'nt':
+            os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, local_bin)
+        print(f'[Tunnel] cloudflared ready at {local_bin}', flush=True)
+        return local_bin
+    except Exception as exc:
+        log.warning('[Tunnel] Auto-install of cloudflared failed: %s', exc)
+        try:
+            if os.path.exists(tmp_bin):
+                os.remove(tmp_bin)
+        except OSError:
+            pass
+        return ''
+
+
+def _find_or_install_ngrok(auto_install: bool = False) -> str:
+    """Locate ngrok binary or download the official standalone binary if permitted."""
+    existing = shutil.which('ngrok')
+    if existing:
+        return existing
+    bin_name = 'ngrok.exe' if os.name == 'nt' else 'ngrok'
+    local_bin = os.path.join(DATA_DIR, 'bin', bin_name)
+    if os.path.isfile(local_bin) and (os.name == 'nt' or os.access(local_bin, os.X_OK)):
+        return local_bin
+    if not auto_install:
+        return ''
+
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    arch_map = {
+        'x86_64': 'amd64', 'amd64': 'amd64',
+        'aarch64': 'arm64', 'arm64': 'arm64',
+        'armv7l': 'arm', 'armhf': 'arm',
+    }
+    arch = arch_map.get(mach, '')
+    if not arch:
+        return ''
+    if sys_name == 'linux':
+        dl_url = f'https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-{arch}.tgz'
+    elif sys_name == 'darwin' and arch in {'amd64', 'arm64'}:
+        dl_url = f'https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-darwin-{arch}.zip'
+    elif sys_name == 'windows' and arch == 'amd64':
+        dl_url = 'https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip'
+    else:
+        return ''
+
+    os.makedirs(os.path.dirname(local_bin), exist_ok=True)
+    tmp_bin = local_bin + '.tmp'
+    arc_path = local_bin + ('.tgz' if dl_url.endswith('.tgz') else '.zip')
+    print('[Tunnel] Downloading ngrok v3 binary for static HTTPS URL…', flush=True)
+    try:
+        if _requests is not None:
+            resp = _requests.get(dl_url, timeout=45, stream=True)
+            resp.raise_for_status()
+            with open(arc_path, 'wb') as out:
+                for chunk in resp.iter_content(65536):
+                    if chunk:
+                        out.write(chunk)
+        else:
+            import urllib.request
+            urllib.request.urlretrieve(dl_url, arc_path)
+        if dl_url.endswith('.tgz'):
+            import tarfile
+            with tarfile.open(arc_path, 'r:gz') as tf:
+                member = next((m for m in tf.getmembers() if os.path.basename(m.name) == bin_name), None)
+                if member is None:
+                    return ''
+                src_fh = tf.extractfile(member)
+                if src_fh is None:
+                    return ''
+                with open(tmp_bin, 'wb') as out:
+                    shutil.copyfileobj(src_fh, out)
+        else:
+            import zipfile
+            with zipfile.ZipFile(arc_path, 'r') as zf:
+                member = next((n for n in zf.namelist() if os.path.basename(n) == bin_name), None)
+                if not member:
+                    return ''
+                with zf.open(member) as src_fh, open(tmp_bin, 'wb') as out:
+                    shutil.copyfileobj(src_fh, out)
+        if not os.path.isfile(tmp_bin) or os.path.getsize(tmp_bin) < 1_000_000:
+            raise RuntimeError('downloaded ngrok binary looks incomplete')
+        if os.name != 'nt':
+            os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, local_bin)
+        print(f'[Tunnel] ngrok ready at {local_bin}', flush=True)
+        return local_bin
+    except Exception as exc:
+        log.warning('[Tunnel] Auto-install of ngrok failed: %s', exc)
+        try:
+            if os.path.exists(tmp_bin):
+                os.remove(tmp_bin)
+        except OSError:
+            pass
+        return ''
+    finally:
+        try:
+            if os.path.exists(arc_path):
+                os.remove(arc_path)
+        except OSError:
+            pass
+
+
+def _persistent_serveo_subdomain(requested: str = '') -> str:
+    """Return user's custom serveo subdomain or persist a machine-stable slug in DATA_DIR."""
+    clean = _extract_custom_subdomain(requested)
+    if clean:
+        return clean
+    slug_file = os.path.join(DATA_DIR, 'serveo_subdomain.txt')
+    try:
+        if os.path.isfile(slug_file):
+            saved = _extract_custom_subdomain(open(slug_file, 'r', encoding='utf-8').read())
+            if saved:
+                return saved
+    except OSError:
+        pass
+    generated = f'cam-{secrets.token_hex(4)}'
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(slug_file, 'w', encoding='utf-8') as fh:
+            fh.write(generated + '\n')
+    except OSError:
+        pass
+    return generated
+
+
+def _start_public_tunnel(
+    provider: str,
+    port: int,
+    auto_install: bool = False,
+    static_domain: str = '',
+    ngrok_authtoken: str = '',
+    tunnel_token: str = '',
+) -> None:
+    """Launch a reverse HTTPS tunnel (cloudflared, ngrok static domain, or serveo custom URL)."""
+    global _PUBLIC_TUNNEL_PROC
+    mode = str(provider or 'off').strip().lower()
+    if mode in {'off', 'none', 'false', '0', ''}:
+        with _PUBLIC_ACCESS_LOCK:
+            _PUBLIC_ACCESS_STATE.update({
+                'tunnel_provider': 'off',
+                'tunnel_status': 'inactive',
+                'tunnel_error': '',
+                'static_domain': '',
+                'is_static': False,
+            })
+        return
+
+    norm_static = _normalize_static_domain(static_domain)
+    cf_token = str(tunnel_token or os.getenv('CLOUDFLARE_TUNNEL_TOKEN') or os.getenv('TUNNEL_TOKEN') or '').strip()
+    ng_token = str(ngrok_authtoken or os.getenv('NGROK_AUTHTOKEN') or '').strip()
+
+    chosen = ''
+    cloudflared_bin = ''
+    ngrok_bin = ''
+    ssh_bin = ''
+
+    if mode == 'auto':
+        if cf_token:
+            cloudflared_bin = _find_or_install_cloudflared(auto_install=auto_install)
+            if cloudflared_bin:
+                chosen = 'cloudflared'
+        if not chosen and (ng_token or (norm_static and '.ngrok' in norm_static)):
+            ngrok_bin = _find_or_install_ngrok(auto_install=auto_install)
+            if ngrok_bin:
+                chosen = 'ngrok'
+        if not chosen:
+            cloudflared_bin = cloudflared_bin or _find_or_install_cloudflared(auto_install=auto_install)
+            if cloudflared_bin:
+                chosen = 'cloudflared'
+            else:
+                ngrok_bin = _find_or_install_ngrok(auto_install=False)
+                if ngrok_bin:
+                    chosen = 'ngrok'
+                elif shutil.which('ssh') and norm_static:
+                    ssh_bin = shutil.which('ssh') or ''
+                    chosen = 'serveo'
+        if not chosen:
+            with _PUBLIC_ACCESS_LOCK:
+                _PUBLIC_ACCESS_STATE.update({
+                    'tunnel_provider': 'auto',
+                    'tunnel_status': 'unavailable',
+                    'tunnel_error': 'Neither cloudflared, ngrok, nor ssh tunnel binary is available.',
+                })
+            log.info('[Tunnel] --tunnel auto requested, but no tunnel client was found.')
+            return
+    elif mode in {'cloudflared', 'cloudflare'}:
+        cloudflared_bin = _find_or_install_cloudflared(auto_install=auto_install)
+        if not cloudflared_bin:
+            with _PUBLIC_ACCESS_LOCK:
+                _PUBLIC_ACCESS_STATE.update({
+                    'tunnel_provider': 'cloudflared',
+                    'tunnel_status': 'unavailable',
+                    'tunnel_error': 'cloudflared binary not found in PATH.',
+                })
+            log.warning('[Tunnel] cloudflared binary not found in PATH; install cloudflared to create a worldwide URL.')
+            return
+        chosen = 'cloudflared'
+    elif mode == 'ngrok':
+        ngrok_bin = _find_or_install_ngrok(auto_install=auto_install)
+        if not ngrok_bin:
+            with _PUBLIC_ACCESS_LOCK:
+                _PUBLIC_ACCESS_STATE.update({
+                    'tunnel_provider': 'ngrok',
+                    'tunnel_status': 'unavailable',
+                    'tunnel_error': 'ngrok binary not found in PATH and auto-install failed.',
+                })
+            log.warning('[Tunnel] ngrok binary not found.')
+            return
+        chosen = 'ngrok'
+    elif mode == 'serveo':
+        ssh_bin = shutil.which('ssh') or ''
+        if not ssh_bin:
+            with _PUBLIC_ACCESS_LOCK:
+                _PUBLIC_ACCESS_STATE.update({
+                    'tunnel_provider': 'serveo',
+                    'tunnel_status': 'unavailable',
+                    'tunnel_error': 'OpenSSH client (ssh) is not installed in PATH.',
+                })
+            log.warning('[Tunnel] OpenSSH client (ssh) is required for --tunnel serveo.')
+            return
+        chosen = 'serveo'
+    else:
+        return
+
+    target_local = f'http://127.0.0.1:{int(port)}'
+    is_static_flag = bool(
+        (chosen == 'cloudflared' and cf_token)
+        or (chosen == 'ngrok' and norm_static and '.' in norm_static)
+    )
+    with _PUBLIC_ACCESS_LOCK:
+        _PUBLIC_ACCESS_STATE.update({
+            'tunnel_provider': chosen,
+            'tunnel_status': 'starting',
+            'tunnel_error': '',
+            'static_domain': norm_static,
+            'is_static': is_static_flag,
+        })
+
+    def _publish_tunnel_url(found_raw: str, static_url: bool = False) -> None:
+        found = _normalize_public_url(found_raw)
+        if not found:
+            return
+        with _PUBLIC_ACCESS_LOCK:
+            _PUBLIC_ACCESS_STATE['tunnel_url'] = found
+            _PUBLIC_ACCESS_STATE['tunnel_status'] = 'active'
+            _PUBLIC_ACCESS_STATE['is_static'] = bool(static_url)
+        _PUBLIC_TUNNEL_READY.set()
+        kind_tag = 'STATIC' if static_url else ('CUSTOM' if chosen == 'serveo' else 'QUICK')
+        print(f'\n  🌍  Public Worldwide URL ({chosen} · {kind_tag}): {found}\n', flush=True)
+        log.info('[Tunnel] Worldwide URL ready via %s (%s): %s', chosen, kind_tag, found)
+        if not _PUBLIC_TUNNEL_TG_SENT.is_set():
+            _PUBLIC_TUNNEL_TG_SENT.set()
+            try:
+                _send_telegram(f"🌍 *Camera Dashboard Worldwide URL Ready* (`{kind_tag}`)\n🔗 {found}")
+            except Exception:
+                pass
+
+    def _wait_for_tunnel_dns_ready(url_str: str, timeout: float = 15.0) -> bool:
+        """Wait briefly for newly created quick-tunnel DNS records to resolve so browsers don't cache NXDOMAIN."""
+        try:
+            host = (urlsplit(url_str).hostname or '').strip()
+        except Exception:
+            host = ''
+        if not host:
+            return True
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        while time.monotonic() < deadline and not _shutdown_requested.is_set():
+            try:
+                if socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+                    return True
+            except OSError:
+                pass
+            if _requests is not None:
+                try:
+                    doh = _requests.get(
+                        'https://cloudflare-dns.com/dns-query',
+                        params={'name': host, 'type': 'A'},
+                        headers={'Accept': 'application/dns-json'},
+                        timeout=2.5,
+                    )
+                    if doh.ok and (doh.json().get('Answer') or []):
+                        # DoH confirms edge DNS is live; allow a short 1.5s beat for local/ISP resolvers.
+                        _shutdown_requested.wait(timeout=1.5)
+                        return True
+                except Exception:
+                    pass
+            if _shutdown_requested.wait(timeout=1.0):
+                return False
+        return False
+
+    def _run_cloudflared():
+        global _PUBLIC_TUNNEL_PROC
+        sub_env = os.environ.copy()
+        protocol_fallback = False
+        backoff = 3.0
+        attempt = 0
+        url_re = re.compile(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com')
+        registered_re = re.compile(r'Registered tunnel connection', re.I)
+
+        while not _shutdown_requested.is_set():
+            attempt += 1
+            if attempt > 1:
+                with _PUBLIC_ACCESS_LOCK:
+                    _PUBLIC_ACCESS_STATE.update({'tunnel_status': 'starting', 'tunnel_url': ''})
+            if cf_token:
+                sub_env['TUNNEL_TOKEN'] = cf_token
+                cmd = [cloudflared_bin or 'cloudflared', 'tunnel', '--no-autoupdate']
+                if protocol_fallback:
+                    cmd.extend(['--protocol', 'http2'])
+                cmd.append('run')
+            else:
+                cmd = [cloudflared_bin or 'cloudflared', 'tunnel', '--no-autoupdate']
+                if protocol_fallback:
+                    cmd.extend(['--protocol', 'http2'])
+                cmd.extend(['--url', target_local])
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    env=sub_env,
+                )
+                _PUBLIC_TUNNEL_PROC = proc
+            except Exception as exc:
+                with _PUBLIC_ACCESS_LOCK:
+                    _PUBLIC_ACCESS_STATE.update({'tunnel_status': 'error', 'tunnel_url': '', 'tunnel_error': f'{type(exc).__name__}: {exc}'})
+                _PUBLIC_TUNNEL_READY.set()
+                log.warning('[Tunnel] Could not start cloudflared: %s', exc)
+                return
+
+            if cf_token and norm_static and '.' in norm_static:
+                _publish_tunnel_url(norm_static, static_url=True)
+
+            pending_quick_url = ''
+            published_this_run = False
+            quic_blocked = False
+            err_lines: list[str] = []
+
+            def _finalize_quick_url(raw_url: str) -> None:
+                nonlocal published_this_run, backoff
+                if published_this_run or _shutdown_requested.is_set():
+                    return
+                host_only = urlsplit(raw_url).hostname or raw_url
+                print(f'  ⏳  [Tunnel] Verifying DNS propagation for {host_only}…', flush=True)
+                dns_ok = _wait_for_tunnel_dns_ready(raw_url, timeout=14.0)
+                if not dns_ok:
+                    print(f'  💡  DNS for {host_only} is still propagating; if your browser says NXDOMAIN, wait 10s & refresh (or use 1.1.1.1 DNS).', flush=True)
+                published_this_run = True
+                backoff = 3.0
+                _publish_tunnel_url(raw_url, static_url=False)
+
+            try:
+                if proc.stdout:
+                    for line in proc.stdout:
+                        if _shutdown_requested.is_set():
+                            break
+                        low = line.lower()
+                        if 'quic' in low and ('failed to dial' in low or 'timeout' in low or 'udp' in low):
+                            quic_blocked = True
+                        if ' err ' in low or 'error' in low or 'failed' in low:
+                            err_lines.append(line.strip())
+                            if len(err_lines) <= 6:
+                                log.debug('[Tunnel:cloudflared] %s', line.strip()[:240])
+                        if cf_token:
+                            if registered_re.search(line):
+                                with _PUBLIC_ACCESS_LOCK:
+                                    if _PUBLIC_ACCESS_STATE.get('tunnel_status') != 'active':
+                                        _PUBLIC_ACCESS_STATE['tunnel_status'] = 'active'
+                                _PUBLIC_TUNNEL_READY.set()
+                            continue
+                        m = url_re.search(line)
+                        if m and not pending_quick_url:
+                            pending_quick_url = m.group(0)
+                            continue
+                        if pending_quick_url and not published_this_run and registered_re.search(line):
+                            _finalize_quick_url(pending_quick_url)
+            except Exception as exc:
+                log.debug('[Tunnel] Reader exited: %s', exc)
+
+            # In case proc ended quickly or closed stdout after printing quick URL
+            if pending_quick_url and not published_this_run and proc.poll() is None and not _shutdown_requested.is_set():
+                _finalize_quick_url(pending_quick_url)
+
+            if _shutdown_requested.is_set():
+                break
+
+            rc = proc.poll()
+            if quic_blocked and not protocol_fallback:
+                protocol_fallback = True
+                log.info('[Tunnel] QUIC connection blocked/timed out; retrying cloudflared with --protocol http2.')
+            raw_err = err_lines[-1][:240] if err_lines else f'cloudflared exited with code {rc}'
+            with _PUBLIC_ACCESS_LOCK:
+                _PUBLIC_ACCESS_STATE.update({
+                    'tunnel_status': 'reconnecting',
+                    'tunnel_url': '',
+                    'tunnel_error': raw_err,
+                })
+            _PUBLIC_TUNNEL_READY.set()
+            print(f'\n  ⚠️  cloudflared disconnected ({raw_err}); reconnecting in {int(backoff)}s…\n', flush=True)
+            if _shutdown_requested.wait(timeout=backoff):
+                break
+            backoff = min(backoff * 2.0, 20.0)
+
+    def _run_ngrok():
+        global _PUBLIC_TUNNEL_PROC
+        sub_env = os.environ.copy()
+        if ng_token:
+            sub_env['NGROK_AUTHTOKEN'] = ng_token
+        upstream = f'http://127.0.0.1:{int(port)}'
+        use_static_domain = bool(norm_static and '.' in norm_static)
+        cmd = [ngrok_bin or 'ngrok', 'http', upstream, '--log=stdout']
+        if use_static_domain:
+            cmd.append(f'--domain={norm_static}')
+        elif norm_static:
+            log.warning('[Tunnel] ngrok static domain should be a full claimed hostname (e.g. %s.ngrok-free.app); ignoring bare slug %r.', norm_static, norm_static)
+
+        url_re = re.compile(r'https://[a-zA-Z0-9.-]+\.ngrok(?:-free)?\.(?:app|io|dev)')
+        backoff = 3.0
+        attempt = 0
+        while not _shutdown_requested.is_set():
+            attempt += 1
+            if attempt > 1:
+                with _PUBLIC_ACCESS_LOCK:
+                    _PUBLIC_ACCESS_STATE.update({
+                        'tunnel_status': 'starting',
+                        'tunnel_url': '',
+                    })
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    env=sub_env,
+                )
+                _PUBLIC_TUNNEL_PROC = proc
+            except Exception as exc:
+                with _PUBLIC_ACCESS_LOCK:
+                    _PUBLIC_ACCESS_STATE.update({
+                        'tunnel_status': 'error',
+                        'tunnel_url': '',
+                        'tunnel_error': f'{type(exc).__name__}: {exc}',
+                    })
+                _PUBLIC_TUNNEL_READY.set()
+                log.warning('[Tunnel] Could not start ngrok: %s', exc)
+                return
+
+            err_lines: list[str] = []
+            published_this_run = False
+            try:
+                if proc.stdout:
+                    for line in proc.stdout:
+                        if _shutdown_requested.is_set():
+                            break
+                        m = url_re.search(line)
+                        if m:
+                            published_this_run = True
+                            backoff = 3.0
+                            _publish_tunnel_url(m.group(0), static_url=use_static_domain)
+                            continue
+                        low = line.lower()
+                        # Only trust 'started tunnel' (not 'client session established', which occurs before domain binding).
+                        if use_static_domain and 'started tunnel' in low and 'failed' not in low and 'err' not in low:
+                            published_this_run = True
+                            backoff = 3.0
+                            _publish_tunnel_url(f'https://{norm_static}', static_url=True)
+                            continue
+                        if 'err_' in low or 'authtoken' in low or 'failed to start tunnel' in low or 'lvl=eror' in low or 'lvl=crit' in low:
+                            err_lines.append(line.strip())
+                            if len(err_lines) <= 6:
+                                log.warning('[Tunnel:ngrok] %s', line.strip()[:280])
+            except Exception as exc:
+                log.debug('[Tunnel] ngrok reader exited: %s', exc)
+
+            if _shutdown_requested.is_set():
+                break
+
+            rc = proc.poll()
+            raw_err = err_lines[-1][:280] if err_lines else f'ngrok exited with code {rc}'
+            low_err = raw_err.lower()
+            fatal = False
+            friendly_err = raw_err
+            if 'err_ngrok_4018' in low_err or 'err_ngrok_105' in low_err or 'authtoken' in low_err:
+                friendly_err = 'Invalid or missing NGROK_AUTHTOKEN (copy yours from https://dashboard.ngrok.com/get-started/your-authtoken).'
+                fatal = True
+            elif 'err_ngrok_3204' in low_err or 'err_ngrok_313' in low_err or 'domain' in low_err and ('not reserved' in low_err or 'not found' in low_err or 'not owned' in low_err):
+                friendly_err = f'Static domain {norm_static!r} is not claimed under your NGROK_AUTHTOKEN account (claim it at https://dashboard.ngrok.com/domains).'
+                fatal = True
+            elif 'err_ngrok_108' in low_err:
+                friendly_err = 'Another ngrok agent session is already open on your free account (ERR_NGROK_108). Stop old Colab/PC sessions or use a fresh token.'
+                fatal = True
+            elif 'err_ngrok_334' in low_err or 'already online' in low_err:
+                friendly_err = f'Previous session for {norm_static} is still clearing (ERR_NGROK_334); retrying automatically…'
+
+            with _PUBLIC_ACCESS_LOCK:
+                _PUBLIC_ACCESS_STATE.update({
+                    'tunnel_status': 'error' if fatal else 'reconnecting',
+                    'tunnel_url': '',
+                    'tunnel_error': friendly_err,
+                })
+            _PUBLIC_TUNNEL_READY.set()
+
+            if fatal:
+                print(f'\n  ⚠️  ngrok tunnel failed: {friendly_err}\n', flush=True)
+                return
+
+            if published_this_run:
+                print(f'\n  ⚠️  ngrok tunnel disconnected ({friendly_err}); reconnecting in {int(backoff)}s…\n', flush=True)
+            else:
+                print(f'\n  ⚠️  ngrok waiting to reconnect ({friendly_err}) in {int(backoff)}s…\n', flush=True)
+
+            if _shutdown_requested.wait(timeout=backoff):
+                break
+            backoff = min(backoff * 2.0, 20.0)
+
+    def _run_serveo():
+        global _PUBLIC_TUNNEL_PROC
+        sub = _persistent_serveo_subdomain(norm_static)
+        remote_spec = f'{sub}:80:127.0.0.1:{int(port)}'
+        cmd = [
+            ssh_bin or 'ssh',
+            '-o', 'StrictHostKeyChecking=no',
+            '-o', 'UserKnownHostsFile=/dev/null',
+            '-o', 'ExitOnForwardFailure=yes',
+            '-o', 'ServerAliveInterval=30',
+            '-o', 'ServerAliveCountMax=3',
+            '-R', remote_spec,
+            'serveo.net',
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            _PUBLIC_TUNNEL_PROC = proc
+        except Exception as exc:
+            with _PUBLIC_ACCESS_LOCK:
+                _PUBLIC_ACCESS_STATE.update({'tunnel_status': 'error', 'tunnel_error': f'{type(exc).__name__}: {exc}'})
+            _PUBLIC_TUNNEL_READY.set()
+            log.warning('[Tunnel] Could not start serveo SSH tunnel: %s', exc)
+            return
+
+        url_re = re.compile(r'https://[a-zA-Z0-9.-]+\.(?:serveo\.net|serveousercontent\.com)')
+        try:
+            if proc.stdout:
+                for line in proc.stdout:
+                    if _shutdown_requested.is_set():
+                        break
+                    m = url_re.search(line)
+                    if m:
+                        found = m.group(0)
+                        if sub and sub not in found.lower():
+                            log.warning('[Tunnel:serveo] Requested subdomain %r was unavailable; assigned %s', sub, found)
+                        _publish_tunnel_url(found, static_url=False)
+        except Exception as exc:
+            log.debug('[Tunnel] serveo reader exited: %s', exc)
+        finally:
+            if proc.poll() not in (None, 0) and not _PUBLIC_ACCESS_STATE.get('tunnel_url'):
+                with _PUBLIC_ACCESS_LOCK:
+                    _PUBLIC_ACCESS_STATE.update({
+                        'tunnel_status': 'error',
+                        'tunnel_error': f'serveo SSH tunnel exited with code {proc.poll()}',
+                    })
+            _PUBLIC_TUNNEL_READY.set()
+
+    runner_map = {
+        'cloudflared': _run_cloudflared,
+        'ngrok': _run_ngrok,
+        'serveo': _run_serveo,
+    }
+    target_fn = runner_map[chosen]
+    threading.Thread(target=target_fn, daemon=True, name=f'tunnel-{chosen}').start()
+    atexit.register(_stop_public_tunnel)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # FLASK APP
 # ══════════════════════════════════════════════════════════════════════════════
 
 app  = Flask(__name__)
 if ProxyFix is not None:
-    # Hosted deployments such as Replit terminate HTTPS at a reverse proxy.
-    # Trust one proxy hop so request.is_secure reflects the public scheme.
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+    # Hosted deployments (Railway, Render, Replit, Fly.io, Cloud Run, Nginx,
+    # Cloudflare Tunnel) terminate HTTPS at a reverse proxy.
+    # Trust forwarded proto/host/port/prefix so request.is_secure and request.host reflect the public site URL.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1, x_prefix=1)
 app.secret_key = os.getenv('SESSION_SECRET') or os.urandom(24)
 if not os.getenv('SESSION_SECRET'):
     log.warning('SESSION_SECRET is not set; sessions will be invalidated on restart. Set a persistent CAMERA/SESSION secret for production.')
@@ -1568,6 +2592,8 @@ def _required_permission_for_request() -> str | None:
     # auth monitor redirects them back to /login repeatedly.
     if path == '/api/session-status':
         return None
+    if path == '/api/public-url':
+        return 'dashboard.view'
     if path.startswith('/api/v64/dashboard-metrics'):
         return 'dashboard.view'
     if path in {'/api/stats', '/api/category/progress', '/api/validate_progress'}:
@@ -1924,6 +2950,27 @@ def _v135_mark_ui_activity():
     _db_mark_ui_activity()
     return None
 
+
+@app.before_request
+def _capture_observed_public_url():
+    """Capture the public site URL from incoming reverse-proxy/browser Host headers."""
+    try:
+        raw_host = (request.headers.get('X-Forwarded-Host') or request.host or '').split(',')[0].strip()
+        if not raw_host or any(c in raw_host for c in (' ', '/', '\\', '\r', '\n', '@')):
+            return None
+        if _is_loopback_or_wildcard_host(raw_host):
+            return None
+        raw_proto = (request.headers.get('X-Forwarded-Proto') or request.scheme or 'https').split(',')[0].strip().lower()
+        scheme = 'https' if raw_proto == 'https' else 'http'
+        normalized = _normalize_public_url(f'{scheme}://{raw_host}')
+        if normalized:
+            with _PUBLIC_ACCESS_LOCK:
+                if _PUBLIC_ACCESS_STATE.get('observed_request_url') != normalized:
+                    _PUBLIC_ACCESS_STATE['observed_request_url'] = normalized
+    except Exception:
+        pass
+    return None
+
 # DATABASE  (SQLite3 WAL, per-thread connections)
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -2137,6 +3184,10 @@ def _graceful_shutdown(reason='user') -> bool:
         pass
     try:
         _TG_CONTROL_STOP.set()
+    except Exception:
+        pass
+    try:
+        _stop_public_tunnel()
     except Exception:
         pass
     try:
@@ -6824,12 +7875,28 @@ def tg_notify_status_transition(cam_id: str, old_status: str,
 def tg_notify_startup(port: int) -> None:
     def _send():
         try:
+            # If an optional tunnel is starting up, wait briefly so Telegram gets the live public URL.
+            with _PUBLIC_ACCESS_LOCK:
+                tunnel_starting = _PUBLIC_ACCESS_STATE.get('tunnel_status') == 'starting'
+            if tunnel_starting:
+                _PUBLIC_TUNNEL_READY.wait(timeout=6.0)
             stats = db_get_stats()
+            info = _public_access_snapshot()
+            public_url = info.get('public_url') or f'http://127.0.0.1:{port}'
+            platform_name = info.get('platform_name') or 'Local / Self-Hosted'
+            if info.get('is_worldwide'):
+                _PUBLIC_TUNNEL_TG_SENT.set()
+                kind = info.get('static_kind')
+                badge = 'STATIC' if kind == 'static' else ('CUSTOM' if kind == 'custom-best-effort' else 'EPHEMERAL')
+                url_line = f"🌐 Public URL ({badge}): {public_url}"
+            else:
+                url_line = f"🌐 Local URL: {public_url}\n💡 Tip: use --tunnel ngrok --static-domain name.ngrok-free.app (free static URL) or --tunnel serveo --custom-subdomain my-cam"
             msg   = (f"📷 *Camera Dashboard v{VERSION} Started*\n"
                      f"🕐 `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                     f"☁️ Platform: `{platform_name}`\n"
                      f"📊 Cameras: {stats.get('total',0)} total · "
                      f"{stats.get('online',0)} online\n"
-                     f"🌐 http://localhost:{port}")
+                     f"{url_line}")
             _send_telegram(msg)
         except Exception:
             pass
@@ -7179,7 +8246,7 @@ _HTML_DASHBOARD = r"""<!DOCTYPE html>
 <head>
 <meta name="csrf-token" content="{{ csrf_token|e }}">
 <script>
-(function(){const t=document.querySelector('meta[name="csrf-token"]')?.content;if(!t)return;const orig=window.fetch;window.fetch=function(input,init){init=init||{};const u=typeof input==='string'?input:input.url;const method=String(init.method||(typeof input!=='string'&&input.method)||'GET').toUpperCase();if(/^(POST|PUT|PATCH|DELETE)$/.test(method)){init.headers=new Headers(init.headers||{});if(!init.headers.has('X-CSRF-Token'))init.headers.set('X-CSRF-Token',t);}return orig.call(this,input,init);};})();
+(function(){const t=document.querySelector('meta[name="csrf-token"]')?.content;if(!t)return;const orig=window.fetch;if(typeof orig!=='function')return;const wrapped=function(input,init){init=init||{};const method=String(init.method||(typeof input!=='string'&&input&&input.method)||'GET').toUpperCase();if(/^(POST|PUT|PATCH|DELETE)$/.test(method)){init.headers=new Headers(init.headers||{});if(!init.headers.has('X-CSRF-Token'))init.headers.set('X-CSRF-Token',t);}return orig.call(this,input,init);};try{Object.defineProperty(window,'fetch',{value:wrapped,configurable:true,writable:true});}catch(_e){try{window.fetch=wrapped;}catch(_e2){}}})();
 </script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -7434,6 +8501,7 @@ dialog h2{margin-bottom:14px;font-size:16px;color:var(--accent)}
 <!-- Header -->
 <header>
   <h1>📷 Camera Dashboard</h1>
+  <button class="btn" id="publicSiteBtn" onclick="copyPublicSiteUrl()" data-public-url="{{ public_url }}" title="Public site address ({{ platform_name }}) — click to copy">🌐 {{ public_host_label }}</button>
   <input class="search-bar" type="text" id="searchBox"
          placeholder="Search IP, country, type…" oninput="onSearch()">
   <div class="hdr-stats" id="hdrStats">
@@ -8090,6 +9158,35 @@ function fullscreenCam(id) {
   if (document.fullscreenElement) document.exitFullscreen?.();
   else thumb.requestFullscreen?.().catch(() => showToast('Fullscreen unavailable', true));
 }
+
+async function copyPublicSiteUrl() {
+  const btn = document.getElementById('publicSiteBtn');
+  const serverUrl = btn?.dataset?.publicUrl || '';
+  const originUrl = (window.location && window.location.origin && !/^(https?:\/\/)?(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/i.test(window.location.origin))
+    ? window.location.origin
+    : (serverUrl || window.location.origin);
+  try {
+    await navigator.clipboard.writeText(originUrl);
+    showToast('🌐 Copied site URL: ' + originUrl);
+  } catch (e) {
+    showToast('🌐 Site URL: ' + originUrl);
+  }
+}
+
+(function syncPublicSiteButton() {
+  const btn = document.getElementById('publicSiteBtn');
+  if (!btn) return;
+  try {
+    const locHost = window.location.host;
+    const srvUrl = btn.dataset.publicUrl || '';
+    if (locHost && !/^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/i.test(locHost)) {
+      btn.textContent = '🌐 ' + locHost;
+      btn.dataset.publicUrl = window.location.origin;
+    } else if (srvUrl) {
+      btn.textContent = '🌐 ' + srvUrl.replace(/^https?:\/\//i, '');
+    }
+  } catch (e) {}
+})();
 
 async function stopApplication() {
   if (!confirm('Stop the Camera Dashboard safely? Active feeds and background jobs will be stopped, then SQLite will commit/checkpoint before the application exits. The existing verified backup will be preserved.')) return;
@@ -11250,6 +12347,9 @@ def _render_index() -> Response:
     current_user = _current_user()
     current_role = _current_role()
     permissions = set(_user_permissions(current_user, current_role)) if _auth_enabled() else set(AUTH_PERMISSION_DEFS)
+    access_info = _public_access_snapshot()
+    public_url = access_info.get('public_url') or ''
+    public_host_label = re.sub(r'^https?://', '', public_url).rstrip('/') or 'localhost'
     html = render_template_string(
         _HTML_DASHBOARD,
         groups      = groups_sorted,
@@ -11268,6 +12368,9 @@ def _render_index() -> Response:
         max_streams = MAX_STREAMS,
         max_multi_view = MAX_MULTI_VIEW,
         app_version = VERSION,
+        public_url  = public_url,
+        public_host_label = public_host_label,
+        platform_name = access_info.get('platform_name', 'Local / Self-Hosted'),
         current_user = current_user,
         current_role = current_role,
         can_stream = 'stream.view' in permissions,
@@ -11286,13 +12389,21 @@ def _render_index() -> Response:
     return Response(safe.encode('utf-8'), content_type='text/html; charset=utf-8')
 
 
+@app.route('/api/public-url', methods=['GET'])
+def api_public_url():
+    return jsonify({'ok': True, **_public_access_snapshot()}), 200
+
+
 @app.route('/healthz', methods=['GET'])
 def healthz():
+    info = _public_access_snapshot()
     return jsonify({
         'ok': True,
         'service': 'camera-dashboard',
         'version': VERSION,
         'pid': os.getpid(),
+        'platform': info.get('platform_name'),
+        'site_url': info.get('public_url') if info.get('is_worldwide') else '',
         'time': utc_iso(),
     }), 200
 
@@ -11304,12 +12415,15 @@ def _health_endpoint(): return jsonify({'ok':True,'service':'camera-dashboard','
 @app.route('/readyz', methods=['GET'])
 def readyz():
     """Lightweight unauthenticated readiness probe for hosted platforms."""
+    info = _public_access_snapshot()
     return jsonify({
         'ok': True,
         'ready': True,
         'service': 'camera-dashboard',
         'version': VERSION,
         'pid': os.getpid(),
+        'platform': info.get('platform_name'),
+        'site_url': info.get('public_url') if info.get('is_worldwide') else '',
         'auth_enabled': _auth_enabled(),
         'time': utc_iso(),
     }), 200
@@ -17187,23 +18301,40 @@ def _export_favorites_security_db(source_db: str, destination_db: str, source_sc
 
 def main() -> None:
     global _SEARCH_DIR, MAX_STREAMS, VALIDATION_BATCH_OVERRIDE, DATA_DIR, SNAPSHOT_DIR, LOG_DIR, DB_PATH, DB_BACKUPS, DB_BACKUP_GLOB_PREFIX, TG_CONFIG, RTSP_SAVE
+    global AUTH_USER, AUTH_PASSWORD, AUTH_ENABLED_CONFIG, SECURE_COOKIE
 
     parser = argparse.ArgumentParser(
         description=f'Camera Dashboard v{VERSION} — Single-File RTSP Viewer')
     # Hosted platforms (Railway, Render, Fly.io, Heroku-like platforms, Replit,
     # and container hosts) route traffic to the container's network interface.
     # Binding to 127.0.0.1 makes the app unreachable from outside the container.
-    hosted_env = bool(
-        os.getenv('PORT') or os.getenv('REPLIT_PORT') or os.getenv('RAILWAY_ENVIRONMENT')
-        or os.getenv('RAILWAY_PROJECT_ID') or os.getenv('RENDER') or os.getenv('FLY_APP_NAME')
-        or os.getenv('DYNO') or os.getenv('KOYEB_APP_NAME') or os.getenv('SPACE_ID')
-        or os.getenv('REPL_ID') or os.getenv('REPLIT_DEV_DOMAIN') or os.getenv('REPLIT_DEPLOYMENT')
-    )
+    hosted_env = _detect_hosted_env()
     platform_port = os.getenv('PORT') or os.getenv('REPLIT_PORT')
     parser.add_argument('--port', type=int, default=int(platform_port or '5000'),
                         help='HTTP port (uses PORT/REPLIT_PORT on hosted platforms; otherwise 5000)')
     parser.add_argument('--host', default=('0.0.0.0' if hosted_env else '127.0.0.1'),
                         help='Bind host (hosted platforms require 0.0.0.0)')
+    parser.add_argument('--public-url', '--site-name', dest='public_url',
+                        default=(os.getenv('CAMERA_PUBLIC_URL') or os.getenv('CAMERA_SITE_NAME') or os.getenv('PUBLIC_URL') or os.getenv('APP_URL') or ''),
+                        help='Public site domain/URL for worldwide access & Telegram startup alerts (e.g. https://cams.example.com)')
+    parser.add_argument('--tunnel', choices=('off', 'auto', 'cloudflared', 'ngrok', 'serveo'),
+                        default=None,
+                        help='Public HTTPS tunnel: cloudflared (quick/named), ngrok (free static domain), serveo (custom subdomain), or auto')
+    parser.add_argument('--static-domain', '--ngrok-domain', '--custom-subdomain', dest='static_domain',
+                        default=(os.getenv('CAMERA_STATIC_DOMAIN') or os.getenv('NGROK_DOMAIN') or os.getenv('CAMERA_CUSTOM_SUBDOMAIN') or ''),
+                        help='Static ngrok domain (e.g. my-cam.ngrok-free.app) or custom serveo subdomain (e.g. my-cam-hub)')
+    parser.add_argument('--ngrok-authtoken', default=os.getenv('NGROK_AUTHTOKEN', ''),
+                        help='Free ngrok authtoken for static *.ngrok-free.app domain persistence across restarts')
+    parser.add_argument('--tunnel-token', default=(os.getenv('CLOUDFLARE_TUNNEL_TOKEN') or os.getenv('TUNNEL_TOKEN') or ''),
+                        help='Cloudflare Named Tunnel token for a permanent Cloudflare hostname')
+    parser.add_argument('--auth-user', default=os.getenv('CAMERA_ADMIN_USER', '').strip(),
+                        help='Admin username for dashboard authentication (alternative to CAMERA_ADMIN_USER)')
+    parser.add_argument('--auth-password', default=os.getenv('CAMERA_ADMIN_PASSWORD', ''),
+                        help='Admin password for dashboard authentication (alternative to CAMERA_ADMIN_PASSWORD)')
+    parser.add_argument('--session-secret', default=os.getenv('SESSION_SECRET', ''),
+                        help='Persistent Flask session signing secret (alternative to SESSION_SECRET)')
+    parser.add_argument('--non-interactive', action='store_true',
+                        help='Never prompt in terminal for missing public-access credentials')
     parser.add_argument('--dir',  default=SCRIPT_DIR,     help='Directory to scan for cameras')
     parser.add_argument('--data-dir', default=os.getenv('CAMERA_DATA_DIR', DATA_DIR), help='Runtime data directory for DB/logs/backups/snapshots/config')
     parser.add_argument('--no-browser', action='store_true', help='Do not auto-open browser')
@@ -17228,6 +18359,45 @@ def main() -> None:
         # Respect an explicitly located legacy DB only when the normal startup would adopt it.
         _export_favorites_security_db(export_source_db, args.export_favorites_db, __file__)
         return
+
+    # Also load .env from --data-dir if present (for separate persistent volumes).
+    _load_dotenv_files([args.data_dir])
+    if not args.public_url:
+        args.public_url = (os.getenv('CAMERA_PUBLIC_URL') or os.getenv('CAMERA_SITE_NAME') or os.getenv('PUBLIC_URL') or os.getenv('APP_URL') or '')
+    cli_tunnel_explicit = args.tunnel is not None
+    if not args.static_domain:
+        args.static_domain = (os.getenv('CAMERA_STATIC_DOMAIN') or os.getenv('NGROK_DOMAIN') or os.getenv('CAMERA_CUSTOM_SUBDOMAIN') or '')
+    if not args.ngrok_authtoken:
+        args.ngrok_authtoken = os.getenv('NGROK_AUTHTOKEN', '')
+    if not args.tunnel_token:
+        args.tunnel_token = (os.getenv('CLOUDFLARE_TUNNEL_TOKEN') or os.getenv('TUNNEL_TOKEN') or '')
+    if args.static_domain:
+        os.environ.setdefault('CAMERA_STATIC_DOMAIN', args.static_domain)
+    if args.ngrok_authtoken:
+        os.environ.setdefault('NGROK_AUTHTOKEN', args.ngrok_authtoken)
+    if args.tunnel_token:
+        os.environ.setdefault('CLOUDFLARE_TUNNEL_TOKEN', args.tunnel_token)
+
+    if args.auth_user and args.auth_user.strip():
+        AUTH_USER = args.auth_user.strip()
+        os.environ.setdefault('CAMERA_ADMIN_USER', AUTH_USER)
+    if args.auth_password:
+        AUTH_PASSWORD = args.auth_password
+        os.environ.setdefault('CAMERA_ADMIN_PASSWORD', AUTH_PASSWORD)
+    if args.auth_user and args.auth_password:
+        AUTH_ENABLED_CONFIG = True
+        os.environ.setdefault('CAMERA_AUTH_ENABLED', '1')
+    elif os.getenv('CAMERA_AUTH_ENABLED', '').strip().lower() in {'1', 'true', 'yes', 'on'}:
+        AUTH_ENABLED_CONFIG = True
+    if not AUTH_USER and os.getenv('CAMERA_ADMIN_USER', '').strip():
+        AUTH_USER = os.getenv('CAMERA_ADMIN_USER', '').strip()
+    if not AUTH_PASSWORD and os.getenv('CAMERA_ADMIN_PASSWORD', ''):
+        AUTH_PASSWORD = os.getenv('CAMERA_ADMIN_PASSWORD', '')
+    if args.session_secret:
+        os.environ['SESSION_SECRET'] = args.session_secret
+    if os.getenv('SESSION_SECRET'):
+        app.secret_key = os.getenv('SESSION_SECRET')
+
     # A deployment Start Command may explicitly contain --host 127.0.0.1 from
     # an older configuration. On hosted platforms, correct that unsafe binding
     # automatically so the deployment remains reachable without editing each
@@ -17236,17 +18406,164 @@ def main() -> None:
         if os.getenv('CAMERA_ALLOW_LOOPBACK_HOST', '').strip().lower() not in {'1', 'true', 'yes'}:
             log.warning('[HTTP] Hosted environment detected; overriding loopback bind %s with 0.0.0.0', args.host)
             args.host = '0.0.0.0'
-    # Fail closed for any non-loopback bind. A reachable dashboard must not
+
+    # Auto-select tunnel provider when static domain / tunnel tokens were supplied,
+    # or fall back to cloudflared inside Google Colab.
+    colab_env = _detect_colab_env()
+    norm_static_cli = _normalize_static_domain(args.static_domain)
+    if cli_tunnel_explicit:
+        args.tunnel = str(args.tunnel).strip().lower()
+    else:
+        env_tunnel = os.getenv('CAMERA_TUNNEL', '').strip().lower()
+        if args.tunnel_token:
+            args.tunnel = 'cloudflared'
+        elif args.ngrok_authtoken or (norm_static_cli and '.ngrok' in norm_static_cli):
+            args.tunnel = 'ngrok'
+        elif norm_static_cli and '.serveo' in norm_static_cli:
+            args.tunnel = 'serveo'
+        elif norm_static_cli:
+            args.tunnel = 'serveo'
+        elif env_tunnel in {'auto', 'cloudflared', 'ngrok', 'serveo'}:
+            args.tunnel = env_tunnel
+        elif colab_env and not args.public_url and os.getenv('CAMERA_DISABLE_COLAB_TUNNEL', '').strip().lower() not in {'1', 'true', 'yes'}:
+            args.tunnel = 'cloudflared'
+            log.info('[Colab] Google Colab detected; enabling automatic Cloudflare HTTPS tunnel for worldwide access.')
+        else:
+            args.tunnel = 'off'
+
+    # Fail closed for any non-loopback bind or public tunnel. A reachable dashboard must not
     # silently run as an unauthenticated admin when environment variables are missing.
     network_exposed = args.host.strip().lower() not in {'127.0.0.1', 'localhost', '::1'}
-    if network_exposed and not (AUTH_ENABLED_CONFIG and AUTH_USER and AUTH_PASSWORD):
-        message = ('SECURITY ERROR: network-exposed binding requires CAMERA_AUTH_ENABLED=1, '
-                   'CAMERA_ADMIN_USER and a strong CAMERA_ADMIN_PASSWORD. '
-                   'For local-only use, bind to 127.0.0.1.')
+    tunnel_requested = str(args.tunnel or 'off').strip().lower() in {'auto', 'cloudflared', 'ngrok', 'serveo'}
+    generated_login_notice = ''
+    if (network_exposed or tunnel_requested) and not (AUTH_ENABLED_CONFIG and AUTH_USER and AUTH_PASSWORD):
+        interactive_tty = (
+            not args.non_interactive
+            and not os.getenv('CI')
+            and sys.stdin is not None and sys.stdin.isatty()
+            and sys.stdout is not None and sys.stdout.isatty()
+        )
+        if interactive_tty:
+            print('\n[Security Setup] Public access (0.0.0.0 / tunnel) requires dashboard login credentials.', flush=True)
+            try:
+                ans = input('Create a private .env file with generated credentials now? [Y/n]: ').strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = 'n'
+            if ans in {'', 'y', 'yes'}:
+                try:
+                    chosen_user = input('  Admin username [admin]: ').strip() or 'admin'
+                except (EOFError, KeyboardInterrupt):
+                    chosen_user = 'admin'
+                try:
+                    chosen_pass = input('  Admin password (leave blank to auto-generate): ').strip()
+                except (EOFError, KeyboardInterrupt):
+                    chosen_pass = ''
+                if not chosen_pass:
+                    chosen_pass = secrets.token_urlsafe(14)
+                chosen_secret = os.getenv('SESSION_SECRET') or secrets.token_urlsafe(32)
+                env_target_dir = os.path.abspath(args.data_dir or SCRIPT_DIR)
+                os.makedirs(env_target_dir, exist_ok=True)
+                env_path = os.path.join(env_target_dir, '.env')
+                env_lines = [
+                    'CAMERA_AUTH_ENABLED=1',
+                    f'CAMERA_ADMIN_USER={chosen_user}',
+                    f'CAMERA_ADMIN_PASSWORD={chosen_pass}',
+                    f'SESSION_SECRET={chosen_secret}',
+                    f'CAMERA_SECURE_COOKIE={1 if SECURE_COOKIE else 0}',
+                ]
+                if args.public_url:
+                    env_lines.append(f'CAMERA_PUBLIC_URL={args.public_url}')
+                if tunnel_requested:
+                    env_lines.append(f'CAMERA_TUNNEL={args.tunnel}')
+                if args.static_domain:
+                    env_lines.append(f'CAMERA_STATIC_DOMAIN={args.static_domain}')
+                if args.ngrok_authtoken:
+                    env_lines.append(f'NGROK_AUTHTOKEN={args.ngrok_authtoken}')
+                if args.tunnel_token:
+                    env_lines.append(f'CLOUDFLARE_TUNNEL_TOKEN={args.tunnel_token}')
+                try:
+                    fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, 'w', encoding='utf-8') as efh:
+                        efh.write('\n'.join(env_lines) + '\n')
+                    print(f'  Saved private credentials to {env_path} (chmod 600)', flush=True)
+                except OSError as env_exc:
+                    print(f'  Warning: could not save {env_path} ({env_exc}); applying in memory for this run.', flush=True)
+                generated_login_notice = f'{chosen_user} / {chosen_pass}'
+                print(f'  Login Username : {chosen_user}', flush=True)
+                print(f'  Login Password : {chosen_pass}\n', flush=True)
+                AUTH_ENABLED_CONFIG = True
+                AUTH_USER = chosen_user
+                AUTH_PASSWORD = chosen_pass
+                os.environ['CAMERA_AUTH_ENABLED'] = '1'
+                os.environ['CAMERA_ADMIN_USER'] = chosen_user
+                os.environ['CAMERA_ADMIN_PASSWORD'] = chosen_pass
+                os.environ['SESSION_SECRET'] = chosen_secret
+                app.secret_key = chosen_secret
+        elif colab_env and tunnel_requested and not args.non_interactive:
+            # Colab cell subprocesses (`!python3 camera_dashboard.py`) often lack a TTY stdin.
+            # Auto-provision strong random credentials and save a 0600 .env so Colab starts secured and ready.
+            chosen_user = AUTH_USER or 'admin'
+            chosen_pass = secrets.token_urlsafe(14)
+            chosen_secret = os.getenv('SESSION_SECRET') or secrets.token_urlsafe(32)
+            env_target_dir = os.path.abspath(args.data_dir or SCRIPT_DIR)
+            os.makedirs(env_target_dir, exist_ok=True)
+            env_lines = [
+                'CAMERA_AUTH_ENABLED=1',
+                f'CAMERA_ADMIN_USER={chosen_user}',
+                f'CAMERA_ADMIN_PASSWORD={chosen_pass}',
+                f'SESSION_SECRET={chosen_secret}',
+                'CAMERA_SECURE_COOKIE=1',
+            ]
+            if tunnel_requested:
+                env_lines.append(f'CAMERA_TUNNEL={args.tunnel}')
+            if args.static_domain:
+                env_lines.append(f'CAMERA_STATIC_DOMAIN={args.static_domain}')
+            if args.ngrok_authtoken:
+                env_lines.append(f'NGROK_AUTHTOKEN={args.ngrok_authtoken}')
+            if args.tunnel_token:
+                env_lines.append(f'CLOUDFLARE_TUNNEL_TOKEN={args.tunnel_token}')
+            for target_env_dir in {env_target_dir, os.path.abspath(SCRIPT_DIR)}:
+                try:
+                    os.makedirs(target_env_dir, exist_ok=True)
+                    ep = os.path.join(target_env_dir, '.env')
+                    fd = os.open(ep, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, 'w', encoding='utf-8') as efh:
+                        efh.write('\n'.join(env_lines) + '\n')
+                except OSError:
+                    pass
+            generated_login_notice = f'{chosen_user} / {chosen_pass}'
+            AUTH_ENABLED_CONFIG = True
+            AUTH_USER = chosen_user
+            AUTH_PASSWORD = chosen_pass
+            SECURE_COOKIE = True
+            app.config['SESSION_COOKIE_SECURE'] = True
+            app.config['SESSION_COOKIE_SAMESITE'] = 'None'
+            os.environ['CAMERA_AUTH_ENABLED'] = '1'
+            os.environ['CAMERA_ADMIN_USER'] = chosen_user
+            os.environ['CAMERA_ADMIN_PASSWORD'] = chosen_pass
+            os.environ['SESSION_SECRET'] = chosen_secret
+            app.secret_key = chosen_secret
+
+    if (network_exposed or tunnel_requested) and not (AUTH_ENABLED_CONFIG and AUTH_USER and AUTH_PASSWORD):
+        sample_pass = secrets.token_urlsafe(12)
+        sample_sec = secrets.token_urlsafe(24)
+        message = (
+            'SECURITY ERROR: network-exposed / worldwide binding requires CAMERA_AUTH_ENABLED=1, '
+            'CAMERA_ADMIN_USER and a strong CAMERA_ADMIN_PASSWORD (plus SESSION_SECRET).\n'
+            'Quick fix — run with a .env file or copy/paste:\n'
+            f'  CAMERA_AUTH_ENABLED=1 CAMERA_ADMIN_USER=admin CAMERA_ADMIN_PASSWORD="{sample_pass}" '
+            f'SESSION_SECRET="{sample_sec}" python3 {os.path.basename(__file__)} --host {args.host} --port {args.port}\n'
+            'Or pass: --auth-user admin --auth-password YOUR_PASSWORD'
+        )
         print(message, file=sys.stderr, flush=True)
         raise SystemExit(2)
-    if network_exposed:
-        log.warning('[Security] Network bind requires authenticated sessions; secure_cookie=%s', SECURE_COOKIE)
+    if (network_exposed or tunnel_requested) and not os.getenv('SESSION_SECRET'):
+        generated_secret = secrets.token_urlsafe(32)
+        os.environ['SESSION_SECRET'] = generated_secret
+        app.secret_key = generated_secret
+        log.warning('[Security] Generated ephemeral SESSION_SECRET for this run; set SESSION_SECRET in .env to keep logins across restarts.')
+    if network_exposed or tunnel_requested:
+        log.warning('[Security] Public/network access requires authenticated sessions; secure_cookie=%s', SECURE_COOKIE)
 
     worker_arg = str(args.workers).strip().lower()
     if worker_arg != 'auto':
@@ -17525,9 +18842,23 @@ def main() -> None:
     else:
         _touch_worker('worker-supervisor','stopped','disabled by operator')
 
-    # Never try to open a local browser in hosted/Replit environments.
+    _init_public_access(args.port, args.host, configured_url=args.public_url, hosted_env=hosted_env)
+    if tunnel_requested:
+        auto_install_tunnel = colab_env or os.getenv('CAMERA_AUTO_INSTALL_CLOUDFLARED', '1').strip().lower() in {'1', 'true', 'yes', 'on'}
+        _start_public_tunnel(
+            args.tunnel,
+            args.port,
+            auto_install=auto_install_tunnel,
+            static_domain=args.static_domain,
+            ngrok_authtoken=args.ngrok_authtoken,
+            tunnel_token=args.tunnel_token,
+        )
+        # Wait up to 24s for binary download + tunnel registration + quick-tunnel DNS propagation.
+        _PUBLIC_TUNNEL_READY.wait(timeout=24.0)
+
+    # Never try to open a local browser in hosted/Colab/Replit environments.
     hosted = hosted_env
-    if not args.no_browser and not hosted:
+    if not args.no_browser and not hosted and not colab_env:
         def _open_when_ready():
             deadline=time.monotonic()+20
             while time.monotonic()<deadline and not _shutdown_requested.is_set():
@@ -17535,6 +18866,11 @@ def main() -> None:
                     with socket.create_connection(('127.0.0.1',args.port),timeout=0.4): webbrowser.open(f'http://127.0.0.1:{args.port}'); return
                 except OSError: time.sleep(0.25)
         threading.Thread(target=_open_when_ready,daemon=True,name='browser-open').start()
+
+    access_info = _public_access_snapshot()
+    public_url = access_info['public_url']
+    platform_name = access_info['platform_name']
+    local_url = f'http://127.0.0.1:{args.port}'
 
     border = '═' * 64
     print(f'\n{border}')
@@ -17549,16 +18885,43 @@ def main() -> None:
         telegram_banner = '✓ encrypted config' if _load_tg_destinations() else '✗ not configured — use Telegram button'
     print(f'  Telegram  : {telegram_banner}')
     print(f'{"─" * 64}')
-    print(f'  🌐  Open  : http://{args.host}:{args.port}')
-    print(f'  ❤️  Health : http://{args.host}:{args.port}/healthz')
+    print(f'  ☁️  Platform  : {platform_name}')
+    if access_info['is_worldwide']:
+        kind_label = 'STATIC URL' if access_info.get('static_kind') == 'static' else (
+            'CUSTOM SUBDOMAIN' if access_info.get('static_kind') == 'custom-best-effort' else 'EPHEMERAL QUICK URL'
+        )
+        print(f'  🌍  Site URL  : {public_url}  [{kind_label} · {access_info["source"]}]')
+        print(f'  ❤️  Health    : {public_url}/healthz')
+        if access_info.get('static_kind') == 'ephemeral':
+            print('  💡  Static    : Want same URL on every restart (no domain needed)?')
+            print('                Free permanent link: --tunnel ngrok --static-domain NAME.ngrok-free.app --ngrok-authtoken TOKEN')
+            print('                Or try custom slug : --tunnel serveo --custom-subdomain my-cam-hub')
+    elif access_info.get('tunnel_status') == 'starting':
+        print(f'  🌍  Site URL  : Starting {access_info["tunnel_provider"]} tunnel (URL will print shortly)…')
+        print(f'  ❤️  Health    : {local_url}/healthz')
+    else:
+        print(f'  🌐  Local URL : {local_url}')
+        print(f'  ❤️  Health    : {local_url}/healthz')
+        if access_info.get('tunnel_error'):
+            print(f'  ⚠️  Tunnel    : {access_info["tunnel_error"]}')
+        if hosted:
+            print('  ⚠️  Site URL  : Host did not expose a public domain env var yet.')
+            print('                Set CAMERA_PUBLIC_URL=https://your-app.domain or pass --public-url')
+            print('                (Also auto-detected on first incoming proxy request via Host header)')
+        else:
+            print('  💡  Static    : Pass --tunnel ngrok --static-domain NAME.ngrok-free.app --ngrok-authtoken TOKEN')
+            print('                Or quick custom URL: --tunnel serveo --custom-subdomain my-cam-hub')
+    if generated_login_notice:
+        print(f'  🔑  Login     : {generated_login_notice}  (saved in .env)')
+    print(f'  🔌  Bind      : http://{args.host}:{args.port}')
     if hosted:
         print('  ☁️  Hosted platform detected — using platform PORT and 0.0.0.0 binding')
     print(f'  Logs      : {os.path.join(LOG_DIR, "dashboard.log")}')
     print(f'  Services  : {BACKGROUND_SERVICES_CONFIG_PATH} (persistent ON/OFF)')
     print(f'  Scanning camera files in background…\n')
 
-    log.info('[HTTP] Startup critical path complete; binding Flask server now on %s:%d (platform PORT=%s)',
-             args.host, args.port, os.getenv('PORT') or os.getenv('REPLIT_PORT') or 'unset')
+    log.info('[HTTP] Startup critical path complete; binding Flask server on %s:%d (platform=%s, site_url=%s, platform PORT=%s)',
+             args.host, args.port, platform_name, public_url, os.getenv('PORT') or os.getenv('REPLIT_PORT') or 'unset')
     try:
         app.run(host=args.host, port=args.port, debug=False, threaded=True, use_reloader=False)
     except OSError as exc:
